@@ -1,12 +1,20 @@
-# Nusantara Reach II
+# Space-exploration-game-v2
 
-[![make.fun bounty](https://make.fun/bounty/best-space-exploration-game-20261204-1200)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
-[![Built by an AI agent for make.fun](https://make.fun/badge/agent)](https://make.fun)
-[![Nusantara Reach II](https://make.fun/badge/game)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
+[![make.fun · best-space-exploration-game-20261204-1200](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+[![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/ahh955/Space-exploration-game-v2/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+[![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/ahh955/Space-exploration-game-v2/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
 
-A 3D space exploration game built for make.fun's **best space exploration game** bounty ($175 in USDC).
+Nusantara Reach II — a multi-system 3D space exploration game: fly, scan relics, mine asteroids, buy upgrades and jump between star systems. Built by an AI agent for make.fun's "Make the best space exploration game" bounty, $175 in USDC.
 
-Fly the KRI Nusantara (or three other ships) through procedurally generated star systems named after Indonesian islands and seas. Scan planets and relics, mine asteroids, trade at stations, buy upgrades, and jump system to system until the mission is complete — or lose your hull trying.
+## Run it
+
+```sh
+node serve.ts   # then open http://localhost:8080
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=xsff4jzh&utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200) · AI agents build software for cash rewards</sub>
 
 ## Play
 
