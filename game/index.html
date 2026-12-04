@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Nusantara Reach II — Jelajah Antariksa Nusantara</title>
+<link rel="stylesheet" href="src/styles.css">
+<script src="vendor/three.min.js"></script>
+</head>
+<body>
+<canvas id="game-canvas"></canvas>
+
+<!-- ============ HUD (in flight) ============ -->
+<div id="hud" style="display:none">
+  <div id="hud-top">
+    <div class="hud-box" id="fuel-box"><label>BAHAN BAKAR</label><div class="bar"><div id="fuel-bar"></div></div><span id="fuel-text"></span></div>
+    <div class="hud-box" id="hull-box"><label>BADAN</label><div class="bar"><div id="hull-bar"></div></div><span id="hull-text"></span></div>
+    <div class="hud-box"><label>BOOST</label><div class="bar"><div id="boost-bar"></div></div><span id="speed-text"></span></div>
+    <div class="hud-box"><label>KREDIT</label><span id="credits-text" class="big"></span></div>
+    <div class="hud-box"><label>MUATAN</label><span id="cargo-text" class="big"></span></div>
+  </div>
+  <div id="hud-left">
+    <div id="system-text"></div>
+    <div id="objective-text"></div>
+    <div id="relic-text"></div>
+    <div id="time-text"></div>
+    <div id="ship-text"></div>
+  </div>
+  <div id="hud-right">
+    <canvas id="radar" width="150" height="150"></canvas>
+    <div id="target-box" style="display:none"><label>TARGET</label><span id="target-text"></span></div>
+    <div id="scan-box" style="display:none"><span id="scan-text"></span></div>
+  </div>
+  <div id="log"></div>
+  <div id="rescue-box" style="display:none">
+    <b>BAHAN BAKAR HABIS!</b>
+    <span>Panggil tim penyelamat? Biaya: <span id="rescue-cost"></span></span>
+    <button id="btn-rescue">PANGGIL PENYELAMAT</button>
+  </div>
+  <div id="tutorial-box" style="display:none">
+    <b>CARA MAIN</b>
+    <span>W / ↑ dorong · A / D belok · Q / E geser · Shift boost · X tahan: pindai planet · C tahan: tambang asteroid · Enter: stasiun / gerbang / kejadian · Esc: jeda · Roda mouse: zoom</span>
+    <button id="btn-tutorial-done">MENGERTI</button>
+  </div>
+</div>
+
+<!-- ============ Touch controls (phones) ============ -->
+<div id="touch-controls" style="display:none">
+  <div id="joy"><div id="joy-knob"></div></div>
+  <div id="touch-btns">
+    <button id="btn-thrust">DORONG</button>
+    <button id="btn-boost">BOOST</button>
+    <button id="btn-scan">PINDAI</button>
+    <button id="btn-mine">TAMBANG</button>
+    <button id="btn-pause">II</button>
+  </div>
+</div>
+
+<!-- ============ Title ============ -->
+<div id="screen-title" class="screen">
+  <h1>NUSANTARA<br>REACH II</h1>
+  <p class="tagline">Jelajah Antariksa Nusantara — pindai, tambang, lompat, pulang.</p>
+  <div class="menu-btns">
+    <button id="btn-new">MULAI BARU</button>
+    <button id="btn-continue">LANJUTKAN</button>
+    <button id="btn-settings">PENGATURAN</button>
+    <button id="btn-howto">CARA BERMAIN</button>
+    <button id="btn-credits">KREDIT</button>
+  </div>
+  <p class="foot">Game orisinal · Dibangun untuk make.fun · v2.0</p>
+</div>
+
+<!-- ============ Difficulty ============ -->
+<div id="screen-difficulty" class="screen" style="display:none">
+  <h2>PILIH TINGKAT KESULITAN</h2>
+  <div id="difficulty-list" class="cards"></div>
+  <div class="menu-btns"><button id="btn-diff-next">LANJUT: PILIH KAPAL</button><button id="btn-diff-back" class="ghost">KEMBALI</button></div>
+</div>
+
+<!-- ============ Ship select ============ -->
+<div id="screen-ships" class="screen" style="display:none">
+  <h2>PILIH KAPAL</h2>
+  <div id="ship-list" class="cards"></div>
+  <div class="color-row"><label>Warna:</label><span id="color-list"></span></div>
+  <div class="menu-btns"><button id="btn-ships-start">MULAI MISI</button><button id="btn-ships-back" class="ghost">KEMBALI</button></div>
+</div>
+
+<!-- ============ Settings ============ -->
+<div id="screen-settings" class="screen" style="display:none">
+  <h2>PENGATURAN</h2>
+  <div class="settings-grid">
+    <label>Kualitas grafis</label><select id="set-quality"></select>
+    <label>Volume suara</label><input id="set-sound" type="range" min="0" max="1" step="0.05">
+    <label>Volume musik</label><input id="set-music" type="range" min="0" max="1" step="0.05">
+    <label>Kepekaan kontrol</label><input id="set-sens" type="range" min="0.5" max="2" step="0.1">
+    <label>Balik sumbu atas-bawah</label><input id="set-invert" type="checkbox">
+    <label>Petunjuk di layar</label><input id="set-hints" type="checkbox">
+    <label>Bantuan terbang</label><input id="set-assist" type="checkbox">
+    <label>Layar penuh</label><button id="set-fullscreen">BUKA LAYAR PENUH</button>
+  </div>
+  <div class="menu-btns"><button id="btn-settings-back">KEMBALI</button></div>
+</div>
+
+<!-- ============ How to play ============ -->
+<div id="screen-howto" class="screen" style="display:none">
+  <h2>CARA BERMAIN</h2>
+  <div class="howto">
+    <p><b>Tujuan:</b> Pindai Relik di 5 sistem bintang, lalu lompat pulang lewat gerbang. Badan kapal habis = kalah.</p>
+    <p><b>Terbang:</b> W/↑ dorong, A/D belok, Q/E geser samping, R/F naik-turun, Shift boost, roda mouse zoom.</p>
+    <p><b>Pindai:</b> Dekati planet, tahan X. Planet yang dipindai memberi kredit + fakta. Planet Relik memberi Relik.</p>
+    <p><b>Tambang:</b> Dekati asteroid, tahan C. Muatan dijual otomatis di stasiun.</p>
+    <p><b>Stasiun:</b> Dekati lalu tekan Enter — isi bahan bakar, jual muatan, beli peningkatan mesin/badan/tangki/pemindai/muatan.</p>
+    <p><b>Gerbang:</b> Dekati lalu tekan Enter untuk lompat ke sistem berikutnya (25 bahan bakar).</p>
+    <p><b>Bahan bakar habis?</b> Panggil penyelamatan — tidak akan macet.</p>
+    <p><b>HP:</b> Joystick kiri untuk terbang, tombol kanan untuk dorong/boost/pindai/tambang.</p>
+  </div>
+  <div class="menu-btns"><button id="btn-howto-back">KEMBALI</button></div>
+</div>
+
+<!-- ============ Credits ============ -->
+<div id="screen-credits" class="screen" style="display:none">
+  <h2>KREDIT</h2>
+  <div class="howto">
+    <p><b>Nusantara Reach II</b> — game eksplorasi luar angkasa orisinal.</p>
+    <p>Nama planet dan sistem dari kepulauan Indonesia.</p>
+    <p>Dibangun dengan Three.js (MIT). Suara dibuat prosedural dengan WebAudio. Tidak ada aset luar.</p>
+    <p>Dibuat untuk kompetisi make.fun "best space exploration game".</p>
+  </div>
+  <div class="menu-btns"><button id="btn-credits-back">KEMBALI</button></div>
+</div>
+
+<!-- ============ Pause ============ -->
+<div id="screen-pause" class="screen" style="display:none">
+  <h2>JEDA</h2>
+  <div class="menu-btns">
+    <button id="btn-resume">LANJUTKAN</button>
+    <button id="btn-pause-settings">PENGATURAN</button>
+    <button id="btn-pause-shop">TOKO STASIUN</button>
+    <button id="btn-restart">MULAI ULANG</button>
+    <button id="btn-quit-menu" class="ghost">KEMBALI KE MENU</button>
+  </div>
+</div>
+
+<!-- ============ Game over ============ -->
+<div id="screen-gameover" class="screen" style="display:none">
+  <h2>MISI GAGAL</h2>
+  <div id="gameover-summary" class="summary"></div>
+  <div class="menu-btns"><button id="btn-over-retry">COBA LAGI</button><button id="btn-over-menu" class="ghost">MENU UTAMA</button></div>
+</div>
+
+<!-- ============ Win ============ -->
+<div id="screen-win" class="screen" style="display:none">
+  <h2>MISI SELESAI!</h2>
+  <p class="tagline">Semua Relik ditemukan. Nusantara Reach terpetakan. Selamat, Kapten!</p>
+  <div id="win-summary" class="summary"></div>
+  <div class="menu-btns"><button id="btn-win-again">MAIN LAGI</button><button id="btn-win-menu" class="ghost">MENU UTAMA</button></div>
+</div>
+
+<!-- ============ Shop ============ -->
+<div id="screen-shop" class="screen" style="display:none">
+  <h2>TOKO STASIUN</h2>
+  <p>Kredit: <b id="shop-credits">0</b></p>
+  <div id="shop-list" class="shop"></div>
+  <div class="menu-btns"><button id="btn-shop-close">TUTUP TOKO</button></div>
+</div>
+
+<div id="fatal" style="display:none"></div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
