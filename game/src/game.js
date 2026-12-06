@@ -1,589 +1,281 @@
-// Nusantara Reach II — game.js
-// The game itself: state machine, main loop, saving, scanning, mining,
-// jumping, shop, events, win/lose, tutorial, rescue. It owns the rules;
-// render.js owns the picture, menus.js owns the screens, hud.js owns
-// the numbers on screen.
+// game.js — core loop of Nusantara Reach III: scan, mine, sell, jump,
+// discover relics, win and lose. Every loop verb lives here.
 
-import { DIFFICULTIES, SHIPS, SHIP_COLORS, UPGRADES, MISSION, FLIGHT } from './config.js';
-import { buildSystem, nearestPlanet } from './world.js';
-import { makeFlightState, stepFlight, collideWorld } from './physics.js';
-import { makeHud } from './hud.js';
-import { makeMenus } from './menus.js';
-import { makeInput } from './input.js';
-import { makeAudio } from './audio.js';
-import { buildShip } from './ships.js';
-import { GameRenderer } from './render.js';
-import { Effects } from './effects.js';
-import { clamp, fmtInt, fmtTime, dist3 } from './util.js';
-
-const SAVE_KEY = 'nusantara-reach-2-save-v1';
-
-export function makeGame(canvas) {
-  const audio = makeAudio();
-  const input = makeInput();
-  const hud = makeHud();
-  let renderer = null;
-  let effects = null;
-  let menus = null;
-
-  const S = {
-    screen: 'title', // title|difficulty|ships|settings|howto|credits|playing|paused|shop|gameover|win
-    prevScreen: 'title',
-    settings: null,
-    difficulty: DIFFICULTIES.normal,
-    ship: SHIPS.balanced,
-    colorId: 'std',
-    systemIndex: 0,
-    sys: null,
-    flight: null,
-    upgrades: { engine: 0, hull: 0, tank: 0, scanner: 0, cargo: 0 },
-    credits: 0,
-    cargo: 0,
-    relics: 0,
-    time: 0,
-    distance: 0,
-    systemsVisited: 1,
-    targetId: null,
-    scanTarget: null,
-    scanProgress: 0,
-    mineTarget: null,
-    tutorialStep: 0,
-    tutorialDone: false,
-    zoom: 1,
-    shipGroup: null,
-    lastHitAt: 0,
-    jumpCooldown: 0,
-    saveExists: false,
-  };
-
-  function cargoMax() {
-    return S.ship.cargo * (1 + 0.4 * (S.upgrades.cargo || 0));
+function scanPlanet(state) {
+  if (!state.started || state.over || state.paused) return false;
+  const sys = state.world.system;
+  const near = nearestPlanet(state, sys);
+  if (!near.planet || near.gap > state.scannerRange) {
+    showToast(state, 'No planet in scan range — fly closer (blue ring on radar).');
+    return false;
   }
-  function fuelMax() {
-    return S.difficulty.startFuel * (S.ship.fuel / 100) * (1 + 0.3 * (S.upgrades.tank || 0));
-  }
-  function hullMax() {
-    return S.difficulty.startHull * (S.ship.hull / 100) + 25 * (S.upgrades.hull || 0);
-  }
-  function scanRange() {
-    return FLIGHT.scanRangeBase * S.ship.scan * (1 + 0.2 * (S.upgrades.scanner || 0));
-  }
+  if (state.scanning) return false;
+  const diff = buildDifficultyTable()[state.difficulty];
+  const time = diff.scanTime * (state.scanBoost ? 0.6 : 1) / (1 + state.upgrades.scanner * 0.2);
+  state.scanning = { planet: near.planet, t: 0, total: time };
+  playScanSound(state.audio);
+  showScanProgress(state, 0, near.planet.name.toUpperCase());
+  return true;
+}
 
-  // ---------- setup ----------
-  function init(settings) {
-    S.settings = settings;
-    renderer = new GameRenderer(canvas, qualityPreset());
-    effects = new Effects(renderer.scene);
-    menus = makeMenus({
-      onNewGame: (diffId, shipId, colorId) => startNew(diffId, shipId, colorId),
-      onContinue: () => continueGame(),
-      onResume: () => setScreen('playing'),
-      onRestart: () => startNew(S.difficulty.id, S.ship.id, S.colorId),
-      onQuitToMenu: () => toTitle(),
-      onSettingsChanged: (s) => applySettings(s),
-      onBuyUpgrade: (id) => buyUpgrade(id),
-      onCloseShop: () => setScreen('playing'),
-      onTutorialDone: () => { S.tutorialDone = true; menus.showTutorial(false); saveGame(); },
-      onRescue: () => rescue(),
-      onShipPreview: (shipId) => previewShip(shipId),
-      onOpenShop: () => openShop(),
-    });
-    menus.setSettings(settings);
-    menus.setContinueVisible(loadSave(true) !== null);
-    input.bindTouch();
-    input.state.assist = settings.flightAssist;
-    input.state.sensitivity = settings.sensitivity;
-    input.state.invertY = settings.invertY;
-    window.addEventListener('resize', onResize);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden && S.screen === 'playing') setScreen('paused');
-    });
-    window.addEventListener('blur', () => {
-      if (S.screen === 'playing') setScreen('paused');
-    });
-    canvas.addEventListener('click', (e) => {
-      if (S.screen !== 'playing') return;
-      audio.unlock();
-      input.clickAt(e.clientX, e.clientY);
-    });
-    canvas.addEventListener('touchstart', () => audio.unlock(), { passive: true });
-    onResize();
-    menus.show('screen-title');
-    requestAnimationFrame(loop);
+function finishScan(state) {
+  const scan = state.scanning;
+  state.scanning = null;
+  showScanProgress(state, null);
+  state.scanned++;
+  const planet = scan.planet;
+  const already = state.relicsFound.indexOf(planet.name) >= 0;
+  if (planet.relic && !already) {
+    discoverRelic(state, planet);
+  } else if (planet.relic && already) {
+    logDiscovery(state, 'SCAN ' + planet.name + ': relic already recovered here.');
+    showToast(state, 'Relic already found on ' + planet.name + '.');
+  } else {
+    const ore = planet.ore * 12;
+    state.credits += ore;
+    logDiscovery(state, 'SCAN ' + planet.name + ': rich ore veins mapped, +' + ore + ' credits.');
+    showToast(state, 'Scan complete: ore survey +' + ore + ' cr.');
+    playCoinSound(state.audio);
   }
+  updateHud(state);
+}
 
-  function qualityPreset() {
-    const q = S.settings.quality;
-    if (q === 'low') return { pixelRatio: 1, stars: 1200, asteroids: 60, shadows: false, antialias: false };
-    if (q === 'high') return { pixelRatio: 2, stars: 3500, asteroids: 180, shadows: true, antialias: true };
-    return { pixelRatio: 1.5, stars: 2200, asteroids: 110, shadows: false, antialias: true };
+function discoverRelic(state, planet) {
+  const diff = buildDifficultyTable()[state.difficulty];
+  const reward = Math.round(systemRewardFor(state.systemIndex) * 2.9 * diff.reward);
+  state.relics++;
+  state.relicsFound.push(planet.name);
+  state.credits += reward;
+  logDiscovery(state, 'RELIC FOUND on ' + planet.name + ': +' + reward + ' credits! (' + state.relics + '/5)');
+  showToast(state, '★ RELIC FOUND on ' + planet.name + ' — +' + reward + ' cr!');
+  spawnSparkleRing(state.fx, state.render.scene, planet.x, planet.z, 0xffd23f);
+  playRelicSound(state.audio);
+  if (state.relics >= 5) { setTimeout(function () { showWinScreen(state); }, 900); }
+}
+
+function mineAsteroid(state) {
+  if (!state.started || state.over || state.paused) return false;
+  const sys = state.world.system;
+  const rock = nearestAsteroid(state, sys);
+  if (!rock.rock || rock.gap > 55) {
+    showToast(state, 'No asteroid in mining range — fly closer (grey dots on radar).');
+    return false;
   }
-
-  function applySettings(s) {
-    S.settings = s;
-    if (renderer) renderer.setQuality(qualityPreset());
-    audio.setVolumes(s.soundVolume, s.musicVolume);
-    input.state.assist = s.flightAssist;
-    input.state.sensitivity = s.sensitivity;
-    input.state.invertY = s.invertY;
-    try { localStorage.setItem(SAVE_KEY + '-settings', JSON.stringify(s)); } catch { /* no storage: keep playing */ }
+  if (state.cargo >= state.maxCargo) {
+    showToast(state, 'Cargo full! Sell ore at the STATION.');
+    return false;
   }
+  const take = Math.min(3, rock.rock.ore - rock.rock.mined, state.maxCargo - state.cargo);
+  if (take <= 0) return false;
+  rock.rock.mined += take;
+  state.cargo += take;
+  state.mined += take;
+  spawnExplosionBurst(state.fx, state.render.scene, rock.rock.x, rock.rock.z, 0xff9f43);
+  playMineSound(state.audio);
+  logDiscovery(state, 'MINED ' + take + ' ore from asteroid (' + Math.floor(state.cargo) + '/' + state.maxCargo + ' cargo).');
+  updateHud(state);
+  return true;
+}
 
-  function onResize() {
-    const w = window.innerWidth, h = window.innerHeight;
-    if (renderer) renderer.resize(w, h);
-  }
+function sellCargo(state) {
+  if (state.cargo <= 0) return 0;
+  const value = Math.floor(state.cargo) * oreSellPrice();
+  state.credits += value;
+  logDiscovery(state, 'SOLD ' + Math.floor(state.cargo) + ' ore at ' + state.world.system.station.name + ': +' + value + ' credits.');
+  state.cargo = 0;
+  playCoinSound(state.audio);
+  renderShopRows(state);
+  updateHud(state);
+  return value;
+}
 
-  // ---------- screens ----------
-  function setScreen(name) {
-    S.prevScreen = S.screen;
-    S.screen = name;
-    if (name === 'playing') {
-      menus.show('hud');
-      if (!S.tutorialDone && S.settings.hints) menus.showTutorial(true);
-    } else if (name === 'paused') {
-      menus.show('screen-pause');
-    } else if (name === 'shop') {
-      menus.show('screen-shop');
-      menus.renderShop(S.credits, S.upgrades);
-    } else {
-      menus.show(`screen-${name}`);
+function jumpThroughGate(state) {
+  if (!state.started || state.over || state.paused) return false;
+  const sys = state.world.system;
+  const d = distance2D(state.ship.x, state.ship.z, sys.gate.x, sys.gate.z);
+  if (d >= 70) { showToast(state, 'Fly to the JUMP GATE (purple ring on radar).'); return false; }
+  const cost = jumpFuelCost(state);
+  if (state.fuel < cost) { showToast(state, 'Not enough fuel to jump — need ' + cost + ' fuel. Refuel at the station.'); return false; }
+  if (state.systemIndex >= 4) { showToast(state, 'This is the last system — the final relic is here.'); return false; }
+  state.fuel -= cost;
+  state.systemIndex++;
+  state.jumps++;
+  state.ship.x = 0; state.ship.z = 320;
+  state.ship.vx = 0; state.ship.vz = 0;
+  state.ship.heading = -Math.PI / 2;
+  buildSystemScene(state.render, state);
+  spawnJumpFlash(state.fx, state.render.scene, state.ship.x, state.ship.z);
+  const next = state.world.system;
+  playJumpSound(state.audio);
+  logDiscovery(state, 'JUMPED to ' + next.name + ' system — gate cost ' + cost + ' fuel. Reward here: ' + next.reward + ' cr.');
+  showToast(state, 'Welcome to ' + next.name + ' — scan the relic world!');
+  maybeTriggerEvent(state);
+  updateHud(state);
+  return true;
+}
+
+function maybeTriggerEvent(state) {
+  if (state.difficulty === 'explorer') return;
+  const rng = mulberry32(state.seed + state.jumps * 331 + state.systemIndex * 17);
+  if (rng() < 0.45) {
+    const events = buildEventTable();
+    const ev = events[Math.floor(rng() * events.length)];
+    state.eventsSeen++;
+    if (ev.hull) {
+      state.hull = Math.max(1, state.hull + ev.hull);
+      playAlarmSound(state.audio);
     }
+    if (ev.credits) state.credits += ev.credits;
+    if (ev.ore) state.cargo = Math.min(state.maxCargo, state.cargo + ev.ore);
+    if (ev.scanBoost) state.scanBoost = true;
+    logDiscovery(state, 'EVENT: ' + ev.text);
   }
+}
 
-  function toTitle() {
-    saveGame();
-    if (renderer) renderer.menuBackground(0);
-    setScreen('title');
-    menus.setContinueVisible(loadSave(true) !== null);
+function boostShip(state) {
+  if (!state.started || state.over || state.paused) return;
+  if (state.fuel <= 0) return;
+  state.ship.vx += Math.cos(state.ship.heading) * 30;
+  state.ship.vz += Math.sin(state.ship.heading) * 30;
+  state.fuel = Math.max(0, state.fuel - 4);
+  spawnThrustParticles(state.fx, state.render.scene, state.ship.x, 0, state.ship.z, state.ship.heading, 0x66ccff);
+}
+
+function startNewGame(state, difficulty, shipId) {
+  // Reset the SAME state object in place (never swap it): the render loop,
+  // keyboard handlers and window.NR3 all close over this one object, so a
+  // fresh object here would leave the loop driving a dead game.
+  const keepKeys = state.keys || {};
+  const keepWorld = state.world, keepRender = state.render;
+  const keepAudio = state.audio, keepFx = state.fx;
+  const fresh = newGameState();
+  Object.assign(state, fresh);
+  state.world = keepWorld; state.render = keepRender;
+  state.audio = keepAudio; state.fx = keepFx;
+  state.keys = keepKeys;
+  state.steerInput = 0; state.thrusting = false;
+  state.mapOpen = false; state.shopOpen = false;
+  state.difficulty = difficulty || 'normal';
+  state.shipId = shipId || 'kri-nusantara';
+  state.started = true;
+  applyShipStats(state);
+  // Rebuild the ship mesh for the chosen ship.
+  if (state.render && state.render.shipMesh) {
+    state.render.scene.remove(state.render.shipMesh);
+    state.render.shipMesh = buildShipMesh(state);
+    state.render.scene.add(state.render.shipMesh);
   }
+  buildSystemScene(state.render, state);
+  logDiscovery(state, 'LAUNCH from Nusantara Station — find all 5 RELICS to win.');
+  logDiscovery(state, 'SHIP ' + selectShip(state.shipId).name + ' · ' + buildDifficultyTable()[state.difficulty].label + ' mode.');
+  hideMenuScreen();
+  const end = document.getElementById('end-screen');
+  if (end) end.style.display = 'none';
+  updateHud(state);
+  return state;
+}
 
-  // ---------- ship preview (title screen 3D background) ----------
-  function previewShip(shipId) {
-    if (!renderer) return;
-    const ship = SHIPS[shipId];
-    const tint = (SHIP_COLORS.find((c) => c.id === S.colorId) || SHIP_COLORS[0]).tint;
-    const group = buildShip(shipId, ship.color, tint);
-    group.scale.setScalar(2.2);
-    renderer.setShipModel(group);
-    S.shipGroup = group;
-  }
-
-  // ---------- new game / continue / save ----------
-  function startNew(diffId, shipId, colorId) {
-    S.difficulty = DIFFICULTIES[diffId];
-    S.ship = SHIPS[shipId];
-    S.colorId = colorId;
-    S.systemIndex = 0;
-    S.upgrades = { engine: 0, hull: 0, tank: 0, scanner: 0, cargo: 0 };
-    S.credits = 50;
-    S.cargo = 0;
-    S.relics = 0;
-    S.time = 0;
-    S.distance = 0;
-    S.systemsVisited = 1;
-    S.tutorialStep = 0;
-    S.tutorialDone = false;
-    S.targetId = null;
-    // Fresh ship: fuel and hull reset (a retry after game over must not
-    // start dead).
-    S.flight = makeFlightState(S.ship, S.difficulty);
-    loadSystem(0);
-    setScreen('playing');
-    hud.log(`Misi: pindai Relik di ${MISSION.systemsToWin} sistem, lalu kembali. Selamat terbang, Kapten!`, 'good');
-    hud.log('Tutorial: W/↑ dorong · A/D belok · X tahan untuk memindai · C tambang asteroid.', 'info');
-    audio.unlock();
-  }
-
-  function continueGame() {
-    const save = loadSave();
-    if (!save) return;
-    S.difficulty = DIFFICULTIES[save.difficulty];
-    S.ship = SHIPS[save.ship];
-    S.colorId = save.colorId;
-    S.systemIndex = save.systemIndex;
-    S.upgrades = save.upgrades;
-    S.credits = save.credits;
-    S.cargo = save.cargo;
-    S.relics = save.relics;
-    S.time = save.time;
-    S.distance = save.distance;
-    S.systemsVisited = save.systemsVisited;
-    S.tutorialDone = true;
-    loadSystem(S.systemIndex);
-    S.flight.fuel = save.fuel;
-    S.flight.hull = save.hull;
-    setScreen('playing');
-    hud.log('Simpanan dimuat. Lanjutkan misi!', 'good');
-  }
-
-  function saveGame() {
-    if (!S.flight || S.screen === 'title') return;
+function saveGame(state) {
+  try {
     const data = {
-      difficulty: S.difficulty.id, ship: S.ship.id, colorId: S.colorId,
-      systemIndex: S.systemIndex, upgrades: S.upgrades, credits: S.credits,
-      cargo: S.cargo, relics: S.relics, time: S.time, distance: S.distance,
-      systemsVisited: S.systemsVisited,
-      fuel: S.flight.fuel, hull: S.flight.hull,
+      difficulty: state.difficulty, shipId: state.shipId, systemIndex: state.systemIndex,
+      fuel: state.fuel, hull: state.hull, credits: state.credits, cargo: state.cargo,
+      relics: state.relics, relicsFound: state.relicsFound, upgrades: state.upgrades,
+      elapsed: state.elapsed, jumps: state.jumps, mined: state.mined,
+      ship: { x: state.ship.x, z: state.ship.z, heading: state.ship.heading },
+      log: state.log
     };
-    try { localStorage.setItem(SAVE_KEY, JSON.stringify(data)); } catch { /* ignore */ }
-  }
+    localStorage.setItem('nusantara-reach-3-save', JSON.stringify(data));
+    return true;
+  } catch (e) { return false; }
+}
 
-  function loadSave(peekOnly) {
-    try {
-      const raw = localStorage.getItem(SAVE_KEY);
-      if (!raw) return null;
-      const data = JSON.parse(raw);
-      if (!data || !DIFFICULTIES[data.difficulty] || !SHIPS[data.ship]) return null;
-      return peekOnly ? data : data;
-    } catch { return null; }
-  }
+function loadGame(state) {
+  try {
+    const raw = localStorage.getItem('nusantara-reach-3-save');
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || typeof data.systemIndex !== 'number') return null;
+    return data;
+  } catch (e) { return null; }
+}
 
-  // ---------- systems ----------
-  function loadSystem(index) {
-    S.sys = buildSystem(index, S.difficulty);
-    S.systemIndex = index;
-    if (!S.flight) {
-      S.flight = makeFlightState(S.ship, S.difficulty);
-    } else {
-      // Keep fuel/hull across jumps; respawn near the gate entry point.
-      S.flight.pos = { x: 0, y: 4, z: 60 };
-      S.flight.vel = { x: 0, y: 0, z: 0 };
-      S.flight.angle = Math.PI;
+function continueSavedGame(state) {
+  const data = loadGame(state);
+  if (!data) { showToast(state, 'No saved game found.'); return false; }
+  const fresh = startNewGame(state, data.difficulty, data.shipId);
+  fresh.systemIndex = data.systemIndex;
+  fresh.fuel = data.fuel; fresh.hull = data.hull; fresh.credits = data.credits;
+  fresh.cargo = data.cargo; fresh.relics = data.relics; fresh.relicsFound = data.relicsFound || [];
+  fresh.upgrades = data.upgrades || fresh.upgrades;
+  fresh.elapsed = data.elapsed || 0; fresh.jumps = data.jumps || 0; fresh.mined = data.mined || 0;
+  fresh.log = data.log || [];
+  applyUpgradeStats(fresh);
+  buildSystemScene(fresh.render, fresh);
+  if (data.ship) {
+    fresh.ship.x = data.ship.x; fresh.ship.z = data.ship.z; fresh.ship.heading = data.ship.heading;
+  }
+  logDiscovery(fresh, 'CONTINUED saved mission — ' + fresh.relics + '/5 relics found.');
+  updateHud(fresh);
+  return fresh;
+}
+
+function checkLoseConditions(state) {
+  if (state.over || !state.started || state.difficulty === 'explorer') return;
+  if (state.hull <= 0) { showGameOver(state, 'Your hull was destroyed.'); return; }
+  if (state.fuel <= 0 && state.ship.speed < 1.5) {
+    const sys = state.world.system;
+    const stD = distance2D(state.ship.x, state.ship.z, sys.station.x, sys.station.z);
+    if (stD > 80) { showGameOver(state, 'Out of fuel, adrift far from any station.'); }
+  }
+}
+
+function gameLoop(state, render, dt) {
+  if (!state.started || state.paused || state.over) {
+    renderScene(render, state, dt);
+    return;
+  }
+  state.elapsed += dt;
+  const input = readSteering(state);
+  state.steerInput = input.steer;
+  if (input.steer !== 0) steerShip(state, dt, input.steer);
+  state.thrusting = false;
+  if (input.thrust) {
+    state.thrusting = thrustShip(state, dt, 1);
+    if (state.thrusting) {
+      spawnThrustParticles(state.fx, render.scene, state.ship.x, 0, state.ship.z, state.ship.heading, 0xffb347);
+      setEngineHum(state.audio, 1);
     }
-    renderer.buildSystem(S.sys);
-    const tint = (SHIP_COLORS.find((c) => c.id === S.colorId) || SHIP_COLORS[0]).tint;
-    const group = buildShip(S.ship.id, S.ship.color, tint);
-    group.scale.setScalar(1.5);
-    renderer.setShipModel(group);
-    S.shipGroup = group;
-    effects.clear();
-    S.targetId = S.sys.relic.planetId;
-    S.scanTarget = null;
-    S.scanProgress = 0;
-    S.mineTarget = null;
-    hud.log(`Memasuki ${S.sys.name} — sistem ${index + 1}.`, 'info');
+  } else {
+    setEngineHum(state.audio, 0);
   }
-
-  function jumpNext() {
-    if (S.systemIndex + 1 >= MISSION.systemsToWin && S.relics >= MISSION.systemsToWin) {
-      winGame();
-      return;
-    }
-    if (S.flight.fuel < FLIGHT.jumpFuelCost) {
-      hud.log('Bahan bakar tidak cukup untuk lompat! Isi di stasiun atau minta penyelamatan.', 'bad');
-      audio.error();
-      return;
-    }
-    S.flight.fuel -= FLIGHT.jumpFuelCost;
-    audio.jump();
-    effects.explosion(S.flight.pos, 0xc07cff, 2);
-    S.systemsVisited++;
-    loadSystem(S.systemIndex + 1);
-    hud.log(`Lompat ke ${S.sys.name}!`, 'good');
-    saveGame();
+  if (input.brake) {
+    state.ship.vx *= Math.pow(0.2, dt);
+    state.ship.vz *= Math.pow(0.2, dt);
   }
-
-  // ---------- shop ----------
-  function openShop() {
-    if (S.screen !== 'playing' && S.screen !== 'paused') return;
-    setScreen('shop');
+  applyDrift(state, dt);
+  const hit = checkAsteroidCollision(state, state.world.system);
+  if (hit.hit) {
+    spawnExplosionBurst(state.fx, render.scene, state.ship.x, state.ship.z, 0xff5a5a);
+    logDiscovery(state, 'HULL HIT asteroid! -' + hit.damage + ' hull.');
+    playAlarmSound(state.audio);
+    updateHud(state);
   }
-
-  function buyUpgrade(id) {
-    const u = UPGRADES[id];
-    const lvl = S.upgrades[id] || 0;
-    if (lvl >= u.max) return;
-    const cost = Math.round(u.base * Math.pow(u.mult, lvl));
-    if (S.credits < cost) { audio.error(); return; }
-    S.credits -= cost;
-    S.upgrades[id] = lvl + 1;
-    if (id === 'tank') S.flight.fuelMax = fuelMax();
-    if (id === 'hull') { S.flight.hullMax = hullMax(); S.flight.hull = Math.min(S.flight.hullMax, S.flight.hull + 25); }
-    audio.buy();
-    hud.log(`${u.name} naik ke tingkat ${lvl + 1}!`, 'good');
-    menus.renderShop(S.credits, S.upgrades);
-    saveGame();
+  checkPlanetCollision(state, state.world.system);
+  if (state.scanning) {
+    state.scanning.t += dt;
+    const pct = state.scanning.t / state.scanning.total * 100;
+    showScanProgress(state, Math.min(100, pct), state.scanning.planet.name.toUpperCase());
+    const beamTarget = state.scanning.planet;
+    spawnScanBeam(state.fx, render.scene, { x: state.ship.x, z: state.ship.z }, { x: beamTarget.x, z: beamTarget.z });
+    if (state.scanning.t >= state.scanning.total) finishScan(state);
   }
-
-  // ---------- rescue (fuel empty must never soft-lock) ----------
-  function rescue() {
-    const cost = S.credits >= 100 ? 100 : 0;
-    S.credits -= cost;
-    S.flight.fuel = FLIGHT.rescueFuel;
-    if (cost === 0) S.flight.hull = Math.max(10, S.flight.hull - 20);
-    hud.log(cost > 0 ? 'Tim penyelamat datang! Bahan bakar +40 (100 kredit).' : 'Tim penyelamat datang gratis, tapi badan kapal rusak (-20).', 'good');
-    menus.hideRescue();
-    audio.discover();
+  updateEffects(state.fx, dt);
+  renderScene(render, state, dt);
+  drawRadar(render, state);
+  if (Math.floor(state.elapsed * 2) !== Math.floor((state.elapsed - dt) * 2)) {
+    updateHud(state);
+    if (Math.floor(state.elapsed) % 20 === 0) saveGame(state);
   }
-
-  // ---------- win / lose ----------
-  function summaryHtml() {
-    return `<div>Jarak tempuh: <b>${fmtInt(S.distance)} u</b></div>` +
-      `<div>Sistem dikunjungi: <b>${S.systemsVisited}</b></div>` +
-      `<div>Relik ditemukan: <b>${S.relics}/${MISSION.systemsToWin}</b></div>` +
-      `<div>Kredit: <b>${fmtInt(S.credits)}</b> · Muatan: <b>${Math.floor(S.cargo)}</b></div>` +
-      `<div>Waktu: <b>${fmtTime(S.time)}</b> · Kapal: <b>${S.ship.name}</b> · ${S.difficulty.label}</div>`;
-  }
-  function winGame() {
-    saveGame();
-    try { localStorage.removeItem(SAVE_KEY); } catch { /* ignore */ }
-    audio.discover();
-    menus.showWin(summaryHtml());
-    S.screen = 'win';
-  }
-  function loseGame(reason) {
-    audio.explosion();
-    effects.explosion(S.flight.pos, 0xff6030, 2.5);
-    saveGame();
-    menus.showGameOver(`<div>${reason}</div>` + summaryHtml());
-    S.screen = 'gameover';
-  }
-
-  // ---------- per-frame ----------
-  let lastT = 0;
-  function loop(t) {
-    requestAnimationFrame(loop);
-    const dt = Math.min(0.05, Math.max(0, (t - lastT) / 1000 || 0.016));
-    lastT = t;
-    if (S.screen === 'title' || S.screen === 'difficulty' || S.screen === 'ships' || S.screen === 'settings' || S.screen === 'howto' || S.screen === 'credits') {
-      renderer.menuBackground(dt);
-      return;
-    }
-    if (S.screen !== 'playing') return;
-    update(dt);
-  }
-
-  function update(dt) {
-    const inp = input.poll();
-    if (inp.pause) { setScreen('paused'); return; }
-    S.time += dt;
-    S.jumpCooldown = Math.max(0, S.jumpCooldown - dt);
-
-    // Wheel zoom (desktop): track via wheel listener below.
-    const f = S.flight;
-    const before = { x: f.pos.x, y: f.pos.y, z: f.pos.z };
-    stepFlight(f, inp, S.ship, S.upgrades, { fuelUse: S.difficulty.fuelUse }, dt);
-    S.distance += dist3(before, f.pos);
-
-    // Collisions.
-    const now = performance.now();
-    for (const hit of collideWorld(f, S.sys, S.difficulty)) {
-      if (now - S.lastHitAt > 700) {
-        S.lastHitAt = now;
-        f.hull -= hit.damage;
-        effects.burst(f.pos, 0xff8030, 18, 10);
-        audio.explosion();
-        hud.log(`Tabrakan dengan ${hit.name}! Badan -${Math.round(hit.damage)}.`, 'bad');
-      }
-    }
-    if (f.hull <= 0) { loseGame('Badan kapal hancur. Misi berakhir.'); return; }
-
-    // Fuel empty -> rescue option (never a soft-lock). Hide the tutorial
-    // first: both boxes are centred and must never overlap.
-    if (f.fuel <= 0) {
-      menus.showTutorial(false);
-      menus.showRescue(S.credits);
-      f.fuel = 0;
-    } else {
-      menus.hideRescue();
-    }
-
-    // Targeting: nearest unscanned planet / asteroid / station / gate.
-    updateTargeting(inp, dt);
-
-    // Scanning.
-    updateScan(inp, dt);
-    // Mining.
-    updateMine(inp, dt);
-    // Interactions: station shop, gate jump, events.
-    if (inp.interact) tryInteract();
-
-    // Engine audio + thrust effect.
-    audio.setEngine(f.thrusting, f.boosting ? 1 : f.thrusting ? 0.6 : 0);
-    if (S.shipGroup) {
-      effects.setThrust(S.shipGroup.userData.flameAnchor, f.thrusting, f.boosting ? 1 : 0.6);
-    }
-    effects.setBoost(f.boosting);
-    effects.update(dt);
-
-    // Render.
-    renderer.update(dt, {
-      shipPos: f.pos, shipAngle: f.angle, shipVel: f.vel,
-      thrusting: f.thrusting, boosting: f.boosting,
-      zoom: S.zoom, follow: true,
-    });
-    if (S.shipGroup) {
-      S.shipGroup.position.set(f.pos.x, f.pos.y, f.pos.z);
-      S.shipGroup.rotation.set(0, f.angle, 0);
-      S.shipGroup.rotation.z = f.roll;
-      S.shipGroup.rotation.x = f.pitch * 0.5;
-    }
-
-    // HUD.
-    const { planet } = nearestPlanet(S.sys, f.pos);
-    hud.update({
-      fuel: f.fuel, fuelMax: fuelMax(), hull: f.hull, hullMax: hullMax(),
-      boost: f.boost, speed: f.speed, credits: S.credits,
-      cargo: S.cargo, cargoMax: cargoMax(),
-      systemName: S.sys.name, systemIndex: S.systemIndex,
-      objective: objectiveText(),
-      targetName: planet ? planet.name : '', targetDist: planet ? dist3(f.pos, planet.pos) - planet.radius : 0,
-      relics: S.relics, relicsTotal: MISSION.systemsToWin, time: S.time,
-      scanTarget: S.scanTarget ? S.scanTarget.name : null, scanProgress: S.scanProgress,
-      shipName: S.ship.name, difficultyLabel: S.difficulty.label,
-    });
-    hud.drawRadar(S.sys, f.pos, S.targetId);
-  }
-
-  function objectiveText() {
-    if (S.relics >= MISSION.systemsToWin) return 'Semua relik ditemukan! Lompat lewat gerbang untuk pulang.';
-    const relicPlanet = S.sys.planets.find((p) => p.id === S.sys.relic.planetId);
-    if (relicPlanet && relicPlanet.scanned) return `Relik sistem ini didapat. Lompat ke sistem ${S.systemIndex + 2}.`;
-    return `Pindai Relik di ${relicPlanet ? relicPlanet.name : 'planet target'} (tahan X di dekatnya).`;
-  }
-
-  function updateTargeting(inp, dt) {
-    // Auto-target: relic planet first, else nearest unscanned planet.
-    if (!S.targetId) S.targetId = S.sys.relic.planetId;
-  }
-
-  function updateScan(inp, dt) {
-    const f = S.flight;
-    // Find a planet in scan range.
-    let target = null;
-    for (const p of S.sys.planets) {
-      if (p.scanned) continue;
-      if (dist3(f.pos, p.pos) - p.radius <= scanRange()) { target = p; break; }
-    }
-    if (target && inp.scan) {
-      if (!S.scanTarget || S.scanTarget.id !== target.id) {
-        S.scanTarget = target; S.scanProgress = target.scan || 0;
-        audio.scan();
-      }
-      S.scanProgress += dt / FLIGHT.scanTime;
-      target.scan = S.scanProgress;
-      if (S.scanProgress >= 1) {
-        target.scanned = true;
-        S.scanTarget = null; S.scanProgress = 0;
-        S.credits += MISSION.scanReward;
-        effects.scanRing(target.pos, target.radius + 12, 0x35d0ff);
-        audio.discover();
-        hud.log(`${target.name} dipindai! ${target.fact} (+${MISSION.scanReward} kredit)`, 'good');
-        if (target.id === S.sys.relic.planetId) {
-          S.relics++;
-          S.credits += MISSION.relicReward;
-          hud.log(`RELIK DITEMUKAN: ${S.sys.relic.name}! (+${MISSION.relicReward} kredit)`, 'good');
-          if (S.relics >= MISSION.systemsToWin) {
-            hud.log('Semua relik ditemukan — kembali lewat gerbang lompat!', 'good');
-          }
-        }
-        saveGame();
-      }
-    } else {
-      S.scanTarget = null; S.scanProgress = target ? target.scan || 0 : 0;
-    }
-  }
-
-  function updateMine(inp, dt) {
-    const f = S.flight;
-    let target = null;
-    for (const a of S.sys.asteroids) {
-      if (a.ore <= 0) continue;
-      if (dist3(f.pos, a.pos) - a.radius <= FLIGHT.mineRange) { target = a; break; }
-    }
-    S.mineTarget = target;
-    if (target && inp.mine) {
-      if (S.cargo >= cargoMax()) {
-        hud.log('Muatan penuh! Jual di stasiun.', 'bad');
-        return;
-      }
-      const rate = FLIGHT.mineRate * S.difficulty.miningYield * dt;
-      const got = Math.min(rate, target.ore, cargoMax() - S.cargo);
-      target.ore -= got;
-      S.cargo += got;
-      if (Math.random() < dt * 6) audio.mine();
-      if (target.ore <= 0) {
-        effects.burst(target.pos, 0xffb020, 14, 8);
-        hud.log(`Asteroid habis ditambang. Muatan +${Math.floor(S.cargo)} total.`, 'info');
-      }
-    }
-  }
-
-  function tryInteract() {
-    const f = S.flight;
-    // Station: within 22 units -> shop (sell cargo first).
-    if (S.sys.station && dist3(f.pos, S.sys.station.pos) <= 24) {
-      if (S.cargo > 0) {
-        const earned = Math.floor(S.cargo) * MISSION.mineValue;
-        S.credits += earned;
-        hud.log(`Muatan dijual di ${S.sys.station.name}: +${fmtInt(earned)} kredit.`, 'good');
-        S.cargo = 0;
-        audio.buy();
-      }
-      if (f.fuel < fuelMax()) {
-        const need = Math.ceil(fuelMax() - f.fuel);
-        const cost = Math.ceil(need * 0.5);
-        if (S.credits >= cost) {
-          S.credits -= cost;
-          f.fuel = fuelMax();
-          hud.log(`Bahan bakar diisi penuh (-${fmtInt(cost)} kredit).`, 'good');
-        }
-      }
-      openShop();
-      return;
-    }
-    // Gate: within 20 units -> jump.
-    if (S.sys.gate && dist3(f.pos, S.sys.gate.pos) <= 22 && S.jumpCooldown <= 0) {
-      S.jumpCooldown = 1;
-      jumpNext();
-      return;
-    }
-    // Events: within 14 units -> collect.
-    for (const ev of S.sys.events) {
-      if (!ev.visited && dist3(f.pos, ev.pos) <= 16) {
-        ev.visited = true;
-        if (ev.kind === 'Semburan Matahari') {
-          f.hull -= 15 * S.difficulty.hullDamage;
-          effects.burst(f.pos, 0xffd27a, 20, 12);
-          hud.log('Semburan matahari! Badan -15. Jauhi bintang saat suar aktif.', 'bad');
-        } else {
-          S.credits += ev.reward;
-          effects.scanRing(ev.pos, 14, 0xffb020);
-          audio.discover();
-          hud.log(`${ev.kind} ditemukan! +${ev.reward} kredit.`, 'good');
-        }
-        saveGame();
-        return;
-      }
-    }
-  }
-
-  // Wheel zoom.
-  window.addEventListener('wheel', (e) => {
-    if (S.screen !== 'playing') return;
-    S.zoom = clamp(S.zoom + (e.deltaY > 0 ? 0.12 : -0.12), 0.55, 1.8);
-  }, { passive: true });
-
-  // Test hooks (documented, no UI, do not change the rules): the
-  // play-test harness drives the game through these, the same way the
-  // kit starter's shots.js drives its game. Not a cheat: nothing here
-  // is reachable from the game's own interface.
-  window.__NR2 = {
-    state: S,
-    teleport(x, y, z) {
-      if (!S.flight) return;
-      S.flight.pos = { x, y, z: z ?? 0 };
-      S.flight.vel = { x: 0, y: 0, z: 0 };
-    },
-    setFuel(v) { if (S.flight) S.flight.fuel = v; },
-    setHull(v) { if (S.flight) S.flight.hull = v; },
-    setCredits(v) { S.credits = v; },
-    setRelics(v) { S.relics = v; },
-    system() { return S.sys; },
-    flight() { return S.flight; },
-    loadSystem(i) { loadSystem(i); },
-  };
-
-  return { init, getState: () => S };
+  checkLoseConditions(state);
 }

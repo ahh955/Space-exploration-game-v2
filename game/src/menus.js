@@ -1,223 +1,161 @@
-// Nusantara Reach II — menus.js
-// Every screen of the game: title, difficulty, ship select, settings,
-// how to play, credits, pause, game over, win, shop and the tutorial
-// overlay. One job: DOM screens. game.js owns state; this file only
-// shows screens and reports the player's choices back through callbacks.
+// menus.js — star map, station shop, win and game-over screens.
+// The shop and map are overlays: the 3D world stays visible behind them.
 
-import { DIFFICULTIES, DIFFICULTY_ORDER, SHIPS, SHIP_ORDER, SHIP_COLORS, UPGRADES, UPGRADE_ORDER, QUALITY_ORDER, QUALITY, DEFAULT_SETTINGS } from './config.js';
-import { fmtInt } from './util.js';
-
-export function makeMenus(callbacks) {
-  // callbacks: onNewGame(difficultyId, shipId, colorId), onContinue(),
-  // onResume(), onRestart(), onQuitToMenu(), onSettingsChanged(settings),
-  // onBuyUpgrade(id), onCloseShop(), onTutorialDone(), onRescue()
-  const screens = {};
-  for (const id of ['screen-title', 'screen-difficulty', 'screen-ships', 'screen-settings', 'screen-howto', 'screen-credits', 'screen-pause', 'screen-gameover', 'screen-win', 'screen-shop', 'hud', 'touch-controls']) {
-    screens[id] = document.getElementById(id);
+function openStarMap(state) {
+  const panel = document.getElementById('starmap');
+  if (!panel) return;
+  const list = document.getElementById('starmap-list');
+  const systems = buildStarSystems();
+  let html = '';
+  for (let i = 0; i < systems.length; i++) {
+    const s = systems[i];
+    const done = i < state.systemIndex;
+    const here = i === state.systemIndex;
+    const relicDone = state.relicsFound.length > i;
+    html += '<div class="map-row' + (here ? ' map-here' : '') + '">'
+      + '<span class="map-num">' + (i + 1) + '</span>'
+      + '<span class="map-name">' + s.name.toUpperCase() + '</span>'
+      + '<span class="map-reward">REWARD ' + s.reward + ' CR</span>'
+      + '<span class="map-cost">' + (here ? '◉ YOU ARE HERE' : (done ? '✓ VISITED' : 'JUMP COST ' + (18 + i * 4) + ' FUEL')) + '</span>'
+      + '<span class="map-relic">' + (relicDone ? '★ RELIC FOUND' : '☆ RELIC HIDDEN') + '</span>'
+      + '</div>';
   }
-  let settings = { ...DEFAULT_SETTINGS };
-  let pickedDifficulty = 'normal';
-  let pickedShip = 'balanced';
-  let pickedColor = 'std';
+  list.innerHTML = html;
+  panel.style.display = 'block';
+  state.mapOpen = true;
+}
 
-  function show(id) {
-    for (const [key, el] of Object.entries(screens)) {
-      if (!el) continue;
-      if (key === 'hud' || key === 'touch-controls') continue;
-      el.style.display = key === id ? 'flex' : 'none';
-    }
-    const inGame = id === 'hud';
-    if (screens.hud) screens.hud.style.display = inGame ? 'block' : 'none';
-    const touch = screens['touch-controls'];
-    if (touch) touch.style.display = (inGame && isTouchDevice()) ? 'block' : 'none';
+function closeStarMap(state) {
+  const panel = document.getElementById('starmap');
+  if (panel) panel.style.display = 'none';
+  state.mapOpen = false;
+}
+
+function toggleStarMap(state) {
+  if (state.mapOpen) closeStarMap(state); else openStarMap(state);
+}
+
+function openStationShop(state) {
+  const sys = state.world.system;
+  const d = distance2D(state.ship.x, state.ship.z, sys.station.x, sys.station.z);
+  if (d >= 90 && !state.shopForce) { showToast(state, 'Fly to the STATION to trade (green square on radar).'); return; }
+  const panel = document.getElementById('shop');
+  if (!panel) return;
+  renderShopRows(state);
+  panel.style.display = 'block';
+  state.shopOpen = true;
+  playCoinSound(state.audio);
+}
+
+function closeStationShop(state) {
+  const panel = document.getElementById('shop');
+  if (panel) panel.style.display = 'none';
+  state.shopOpen = false;
+  state.shopForce = false;
+}
+
+function renderShopRows(state) {
+  const list = document.getElementById('shop-list');
+  const catalog = buildUpgradeCatalog();
+  setText('shop-credits', formatCredits(state.credits));
+  setText('shop-cargo', Math.floor(state.cargo) + ' ORE — SELL VALUE ' + formatCredits(Math.floor(state.cargo) * oreSellPrice()) + ' CR');
+  let html = '';
+  for (let i = 0; i < catalog.length; i++) {
+    const u = catalog[i];
+    const lvl = state.upgrades[u.id];
+    const maxed = lvl >= u.max;
+    const price = maxed ? 0 : u.base * (lvl + 1);
+    html += '<div class="shop-row"><span class="shop-name">' + u.name + ' ' + '★'.repeat(lvl) + '☆'.repeat(u.max - lvl) + '</span>'
+      + '<span class="shop-desc">' + u.desc + '</span>'
+      + '<button class="shop-buy" data-up="' + u.id + '" ' + (maxed || state.credits < price ? 'disabled' : '') + '>'
+      + (maxed ? 'MAXED' : 'BUY ' + price + ' CR') + '</button></div>';
   }
-  function isTouchDevice() {
-    return 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  list.innerHTML = html;
+  const btns = list.querySelectorAll('.shop-buy');
+  for (let i = 0; i < btns.length; i++) {
+    btns[i].addEventListener('click', function () { buyUpgrade(state, this.getAttribute('data-up')); });
   }
-  function bind(id, fn) {
-    const el = document.getElementById(id);
-    if (el) el.addEventListener('click', () => { callbacksClick(fn); });
+  const sellBtn = document.getElementById('btn-sell');
+  if (sellBtn) {
+    sellBtn.disabled = state.cargo <= 0;
+    sellBtn.onclick = function () { sellCargo(state); };
   }
-  function callbacksClick(fn) { fn(); }
-  const click = (id, fn) => {
-    const el = document.getElementById(id);
-    if (el) el.addEventListener('click', fn);
-  };
-
-  // ---- title ----
-  click('btn-new', () => { renderDifficulties(); show('screen-difficulty'); });
-  click('btn-continue', () => callbacks.onContinue());
-  click('btn-settings', () => { renderSettings(); show('screen-settings'); });
-  click('btn-howto', () => show('screen-howto'));
-  click('btn-credits', () => show('screen-credits'));
-  for (const back of ['btn-howto-back', 'btn-credits-back', 'btn-diff-back', 'btn-ships-back']) {
-    click(back, () => show('screen-title'));
+  const closeBtn = document.getElementById('btn-close-shop');
+  if (closeBtn) closeBtn.onclick = function () { closeStationShop(state); };
+  const refuelBtn = document.getElementById('btn-refuel');
+  if (refuelBtn) {
+    const need = Math.ceil(state.maxFuel - state.fuel);
+    refuelBtn.disabled = need <= 0 || state.credits < need * 2;
+    refuelBtn.textContent = 'REFUEL ' + need + ' FUEL — ' + (need * 2) + ' CR';
+    refuelBtn.onclick = function () { refuelShip(state); };
   }
-  click('btn-settings-back', () => show('screen-title'));
+}
 
-  // ---- difficulty ----
-  function renderDifficulties() {
-    const wrap = document.getElementById('difficulty-list');
-    if (!wrap) return;
-    wrap.innerHTML = '';
-    for (const id of DIFFICULTY_ORDER) {
-      const d = DIFFICULTIES[id];
-      const card = document.createElement('button');
-      card.className = 'card' + (pickedDifficulty === id ? ' picked' : '');
-      card.innerHTML = `<b>${d.label}</b><span>${d.blurb}</span><small>Bahan bakar ×${d.fuelUse} · Kerusakan ×${d.hullDamage} · Tambang ×${d.miningYield}</small>`;
-      card.addEventListener('click', () => { pickedDifficulty = id; renderDifficulties(); });
-      wrap.appendChild(card);
-    }
-  }
-  click('btn-diff-next', () => { renderShips(); show('screen-ships'); });
+function buyUpgrade(state, upgradeId) {
+  const catalog = buildUpgradeCatalog();
+  let up = null;
+  for (let i = 0; i < catalog.length; i++) if (catalog[i].id === upgradeId) up = catalog[i];
+  if (!up) return false;
+  const lvl = state.upgrades[upgradeId];
+  if (lvl >= up.max) return false;
+  const price = up.base * (lvl + 1);
+  if (state.credits < price) { showToast(state, 'Not enough credits for ' + up.name + '.'); return false; }
+  state.credits -= price;
+  state.upgrades[upgradeId] = lvl + 1;
+  applyUpgradeStats(state);
+  logDiscovery(state, 'UPGRADE BOUGHT: ' + up.name + ' Lv' + (lvl + 1) + ' (-' + price + ' cr)');
+  playCoinSound(state.audio);
+  renderShopRows(state);
+  updateHud(state);
+  return true;
+}
 
-  // ---- ship select ----
-  function statBar(label, frac) {
-    return `<div class="stat"><span>${label}</span><div class="stat-bar"><div style="width:${Math.round(frac * 100)}%"></div></div></div>`;
-  }
-  function renderShips() {
-    const wrap = document.getElementById('ship-list');
-    if (!wrap) return;
-    wrap.innerHTML = '';
-    for (const id of SHIP_ORDER) {
-      const s = SHIPS[id];
-      const card = document.createElement('button');
-      card.className = 'card ship-card' + (pickedShip === id ? ' picked' : '');
-      card.innerHTML = `<b>${s.name} — ${s.role}</b><span>${s.blurb}</span>` +
-        statBar('Kecepatan', s.speed / 1.5) + statBar('Kelincahan', s.agility / 1.5) +
-        statBar('Badan', s.hull / 170) + statBar('Bahan bakar', s.fuel / 160) +
-        statBar('Muatan', s.cargo / 180) + statBar('Pemindai', s.scan / 1.6);
-      card.addEventListener('click', () => { pickedShip = id; renderShips(); callbacks.onShipPreview(id); });
-      wrap.appendChild(card);
-    }
-    const colors = document.getElementById('color-list');
-    if (colors) {
-      colors.innerHTML = '';
-      for (const c of SHIP_COLORS) {
-        const b = document.createElement('button');
-        b.className = 'chip' + (pickedColor === c.id ? ' picked' : '');
-        b.textContent = c.name;
-        b.addEventListener('click', () => { pickedColor = c.id; renderShips(); callbacks.onShipPreview(pickedShip); });
-        colors.appendChild(b);
-      }
-    }
-    // Show the 3D preview of the picked ship behind the list.
-    callbacks.onShipPreview(pickedShip);
-  }
-  click('btn-ships-start', () => callbacks.onNewGame(pickedDifficulty, pickedShip, pickedColor));
+function refuelShip(state) {
+  const need = Math.ceil(state.maxFuel - state.fuel);
+  if (need <= 0) return false;
+  const cost = need * 2;
+  if (state.credits < cost) { showToast(state, 'Not enough credits to refuel.'); return false; }
+  state.credits -= cost;
+  state.fuel = state.maxFuel;
+  logDiscovery(state, 'REFUELLED: tank full (' + state.maxFuel + ' fuel, -' + cost + ' cr)');
+  playCoinSound(state.audio);
+  renderShopRows(state);
+  updateHud(state);
+  return true;
+}
 
-  // ---- settings ----
-  function renderSettings() {
-    const q = document.getElementById('set-quality');
-    if (q) {
-      q.innerHTML = '';
-      for (const id of QUALITY_ORDER) {
-        const o = document.createElement('option');
-        o.value = id; o.textContent = QUALITY[id].label;
-        if (settings.quality === id) o.selected = true;
-        q.appendChild(o);
-      }
-      q.onchange = () => { settings.quality = q.value; applySettings(); };
-    }
-    const bindRange = (id, key) => {
-      const el = document.getElementById(id);
-      if (!el) return;
-      el.value = settings[key];
-      el.oninput = () => { settings[key] = parseFloat(el.value); applySettings(); };
-    };
-    bindRange('set-sound', 'soundVolume');
-    bindRange('set-music', 'musicVolume');
-    bindRange('set-sens', 'sensitivity');
-    const inv = document.getElementById('set-invert');
-    if (inv) { inv.checked = settings.invertY; inv.onchange = () => { settings.invertY = inv.checked; applySettings(); }; }
-    const hints = document.getElementById('set-hints');
-    if (hints) { hints.checked = settings.hints; hints.onchange = () => { settings.hints = hints.checked; applySettings(); }; }
-    const assist = document.getElementById('set-assist');
-    if (assist) { assist.checked = settings.flightAssist; assist.onchange = () => { settings.flightAssist = assist.checked; applySettings(); }; }
-    const fs = document.getElementById('set-fullscreen');
-    if (fs) fs.onclick = () => {
-      if (document.fullscreenElement) document.exitFullscreen();
-      else document.documentElement.requestFullscreen().catch(() => {});
-    };
-  }
-  function applySettings() { callbacks.onSettingsChanged({ ...settings }); }
+function showWinScreen(state) {
+  state.won = true;
+  state.over = true;
+  const panel = document.getElementById('end-screen');
+  const title = document.getElementById('end-title');
+  const body = document.getElementById('end-body');
+  if (title) title.textContent = '★ ALL 5 RELICS FOUND ★';
+  if (body) body.innerHTML = 'You mapped the Nusantara Reach and brought every relic home.<br>'
+    + 'TIME ' + formatTime(state.elapsed) + ' · CREDITS ' + formatCredits(state.credits)
+    + ' · JUMPS ' + state.jumps + ' · ORE MINED ' + state.mined;
+  if (panel) panel.style.display = 'block';
+  playWinFanfare(state.audio);
+}
 
-  // ---- pause ----
-  click('btn-resume', () => callbacks.onResume());
-  click('btn-pause-settings', () => { renderSettings(); show('screen-settings'); });
-  click('btn-restart', () => callbacks.onRestart());
-  click('btn-quit-menu', () => callbacks.onQuitToMenu());
-  click('btn-pause-shop', () => callbacks.onOpenShop());
+function showGameOver(state, reason) {
+  state.over = true;
+  const panel = document.getElementById('end-screen');
+  const title = document.getElementById('end-title');
+  const body = document.getElementById('end-body');
+  if (title) title.textContent = 'MISSION FAILED';
+  if (body) body.innerHTML = reason + '<br>RELICS ' + state.relics + ' / 5 · TIME ' + formatTime(state.elapsed)
+    + '<br>Press NEW GAME to fly again.';
+  if (panel) panel.style.display = 'block';
+  playAlarmSound(state.audio);
+}
 
-  // ---- game over / win ----
-  click('btn-over-retry', () => callbacks.onRestart());
-  click('btn-over-menu', () => callbacks.onQuitToMenu());
-  click('btn-win-menu', () => callbacks.onQuitToMenu());
-  click('btn-win-again', () => callbacks.onRestart());
-  click('btn-rescue', () => callbacks.onRescue());
+function showMenuScreen(state) {
+  const panel = document.getElementById('menu-screen');
+  if (panel) panel.style.display = 'block';
+}
 
-  // ---- shop ----
-  click('btn-shop-close', () => callbacks.onCloseShop());
-  function renderShop(credits, levels) {
-    const wrap = document.getElementById('shop-list');
-    if (!wrap) return;
-    wrap.innerHTML = '';
-    const credEl = document.getElementById('shop-credits');
-    if (credEl) credEl.textContent = fmtInt(credits);
-    for (const id of UPGRADE_ORDER) {
-      const u = UPGRADES[id];
-      const lvl = levels[id] || 0;
-      const maxed = lvl >= u.max;
-      const cost = Math.round(u.base * Math.pow(u.mult, lvl));
-      const row = document.createElement('div');
-      row.className = 'shop-row';
-      row.innerHTML = `<div><b>${u.name} ${'★'.repeat(lvl)}${'☆'.repeat(u.max - lvl)}</b><span>${u.desc}</span></div>`;
-      const btn = document.createElement('button');
-      btn.textContent = maxed ? 'MAKS' : `Beli · ${fmtInt(cost)}`;
-      btn.disabled = maxed || credits < cost;
-      btn.addEventListener('click', () => callbacks.onBuyUpgrade(id));
-      row.appendChild(btn);
-      wrap.appendChild(row);
-    }
-  }
-
-  // ---- tutorial overlay ----
-  click('btn-tutorial-done', () => callbacks.onTutorialDone());
-
-  return {
-    show,
-    renderSettings,
-    renderShop,
-    setContinueVisible(v) {
-      const b = document.getElementById('btn-continue');
-      if (b) b.style.display = v ? 'block' : 'none';
-    },
-    setSettings(s) { settings = { ...DEFAULT_SETTINGS, ...s }; },
-    getSettings() { return { ...settings }; },
-    showGameOver(summary) {
-      const el = document.getElementById('gameover-summary');
-      if (el) el.innerHTML = summary;
-      show('screen-gameover');
-    },
-    showWin(summary) {
-      const el = document.getElementById('win-summary');
-      if (el) el.innerHTML = summary;
-      show('screen-win');
-    },
-    showRescue(credits) {
-      const el = document.getElementById('rescue-box');
-      if (el) el.style.display = 'block';
-      const c = document.getElementById('rescue-cost');
-      if (c) c.textContent = credits >= 100 ? '100 kredit' : 'GRATIS (darurat)';
-    },
-    hideRescue() {
-      const el = document.getElementById('rescue-box');
-      if (el) el.style.display = 'none';
-    },
-    showTutorial(showIt) {
-      const el = document.getElementById('tutorial-box');
-      if (el) el.style.display = showIt ? 'block' : 'none';
-    },
-    setShopOpen(open) { if (open) show('screen-shop'); },
-  };
+function hideMenuScreen() {
+  const panel = document.getElementById('menu-screen');
+  if (panel) panel.style.display = 'none';
 }

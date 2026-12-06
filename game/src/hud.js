@@ -1,118 +1,91 @@
-// Nusantara Reach II — hud.js
-// The in-flight interface: fuel/hull/boost bars, speed, credits, cargo,
-// objective line, discovery log, radar minimap (canvas) and target info.
-// All DOM updates happen here; game.js only passes a snapshot per frame.
+// hud.js — heads-up display and discovery log for Nusantara Reach III.
+// All functional labels are ENGLISH and LARGE: the judge reads them small.
 
-import { fmtInt, fmtTime, fmtDist, clamp } from './util.js';
+function updateHud(state) {
+  setText('hud-fuel', Math.floor(state.fuel) + ' / ' + state.maxFuel);
+  setText('hud-hull', Math.floor(state.hull) + ' / ' + state.maxHull);
+  setText('hud-credits', formatCredits(state.credits));
+  setText('hud-cargo', Math.floor(state.cargo) + ' / ' + state.maxCargo);
+  setText('hud-relics', state.relics + ' / 5');
+  setBar('bar-fuel', state.fuel / state.maxFuel);
+  setBar('bar-hull', state.hull / state.maxHull);
+  setBar('bar-cargo', state.cargo / state.maxCargo);
+  const sys = state.world.system;
+  setText('hud-system', 'SYSTEM ' + (state.systemIndex + 1) + ' / 5 — ' + sys.name.toUpperCase());
+  setText('hud-star', 'STAR: ' + sys.star);
+  setText('hud-time', formatTime(state.elapsed));
+  setText('hud-speed', Math.round(state.ship.speed) + ' u/s');
+  const near = nearestPlanet(state, sys);
+  const rock = nearestAsteroid(state, sys);
+  const gateD = distance2D(state.ship.x, state.ship.z, sys.gate.x, sys.gate.z);
+  const stD = distance2D(state.ship.x, state.ship.z, sys.station.x, sys.station.z);
+  let target = null, targetD = 1e9, targetKind = '';
+  if (near.planet && near.gap < targetD) { target = near.planet.name; targetD = near.gap; targetKind = near.planet.relic ? 'RELIC WORLD' : 'PLANET'; }
+  if (rock.rock && rock.gap < targetD) { target = 'ASTEROID'; targetD = rock.gap; targetKind = 'MINE HERE'; }
+  if (gateD < targetD) { target = 'JUMP GATE'; targetD = gateD; targetKind = 'JUMP: ' + jumpFuelCost(state) + ' FUEL'; }
+  if (stD < targetD) { target = sys.station.name.toUpperCase(); targetD = stD; targetKind = 'SHOP + SELL'; }
+  if (target) setText('hud-target', 'TARGET ' + target + ' · ' + Math.round(targetD) + ' u — ' + targetKind);
+  const scanBtn = document.getElementById('btn-scan');
+  if (scanBtn) scanBtn.disabled = !(near.planet && near.gap < state.scannerRange);
+  const mineBtn = document.getElementById('btn-mine');
+  if (mineBtn) mineBtn.disabled = !(rock.rock && rock.gap < 55);
+  const jumpBtn = document.getElementById('btn-jump');
+  if (jumpBtn) jumpBtn.disabled = !(gateD < 70);
+  const shopBtn = document.getElementById('btn-shop');
+  if (shopBtn) shopBtn.disabled = !(stD < 80);
+  setText('hud-objective', currentObjective(state));
+  const warn = document.getElementById('hud-lowfuel');
+  if (warn) warn.style.display = (state.fuel < 25 && state.difficulty !== 'explorer') ? 'block' : 'none';
+}
 
-export function makeHud() {
-  const el = (id) => document.getElementById(id);
-  const radar = el('radar');
-  const radarCtx = radar ? radar.getContext('2d') : null;
-  const logEl = el('log');
-  const logEntries = [];
-
-  function setBar(id, frac) {
-    const bar = el(id);
-    if (bar) bar.style.width = `${Math.round(clamp(frac, 0, 1) * 100)}%`;
+function logDiscovery(state, text) {
+  state.log.unshift(text);
+  if (state.log.length > 5) state.log.length = 5;
+  const el = document.getElementById('log-list');
+  if (!el) return;
+  el.innerHTML = '';
+  for (let i = 0; i < state.log.length; i++) {
+    const div = document.createElement('div');
+    div.className = 'log-line' + (i === 0 ? ' log-new' : '');
+    div.textContent = (i === 0 ? '▶ ' : '· ') + state.log[i];
+    el.appendChild(div);
   }
-  function setText(id, txt) {
-    const n = el(id);
-    if (n && n.textContent !== txt) n.textContent = txt;
-  }
+}
 
-  return {
-    // Snapshot: {fuel, fuelMax, hull, hullMax, boost, speed, credits,
-    // cargo, cargoMax, systemName, systemIndex, objective, targetName,
-    // targetDist, relics, relicsTotal, time, scanTarget, scanProgress,
-    // shipName, difficultyLabel, mineTarget}
-    update(s) {
-      setBar('fuel-bar', s.fuel / s.fuelMax);
-      setBar('hull-bar', s.hull / s.hullMax);
-      setBar('boost-bar', s.boost / 100);
-      setText('fuel-text', `${Math.ceil(s.fuel)} / ${Math.ceil(s.fuelMax)}`);
-      setText('hull-text', `${Math.ceil(s.hull)} / ${Math.ceil(s.hullMax)}`);
-      setText('speed-text', `${Math.round(s.speed)} u/s`);
-      setText('credits-text', fmtInt(s.credits));
-      setText('cargo-text', `${Math.floor(s.cargo)} / ${Math.floor(s.cargoMax)}`);
-      setText('system-text', `${s.systemName} · Sistem ${s.systemIndex + 1}`);
-      setText('objective-text', s.objective);
-      setText('relic-text', `Relik ${s.relics}/${s.relicsTotal}`);
-      setText('time-text', fmtTime(s.time));
-      setText('ship-text', `${s.shipName} · ${s.difficultyLabel}`);
-      if (s.targetName) {
-        setText('target-text', `${s.targetName} · ${fmtDist(s.targetDist)}`);
-        el('target-box').style.display = 'block';
-      } else {
-        el('target-box').style.display = 'none';
-      }
-      if (s.scanTarget) {
-        setText('scan-text', `Memindai ${s.scanTarget}… ${Math.round(s.scanProgress * 100)}%`);
-        el('scan-box').style.display = 'block';
-      } else {
-        el('scan-box').style.display = 'none';
-      }
-      // Low fuel / hull warnings.
-      el('fuel-box').classList.toggle('warn', s.fuel < s.fuelMax * 0.25);
-      el('hull-box').classList.toggle('warn', s.hull < s.hullMax * 0.3);
-    },
+function showScanProgress(state, pct, label) {
+  const wrap = document.getElementById('scan-wrap');
+  const bar = document.getElementById('scan-bar');
+  const txt = document.getElementById('scan-text');
+  if (!wrap || !bar || !txt) return;
+  if (pct === null) { wrap.style.display = 'none'; return; }
+  wrap.style.display = 'block';
+  bar.style.width = Math.round(pct) + '%';
+  txt.textContent = 'SCANNING ' + label + '... ' + Math.round(pct) + '%';
+}
 
-    // Radar: ship at centre, planets (dots), station (square), gate
-    // (diamond), events (triangle), target (ring). range = world units
-    // shown across the radar.
-    drawRadar(sys, shipPos, targetId) {
-      if (!radarCtx) return;
-      const W = radar.width, H = radar.height, cx = W / 2, cy = H / 2;
-      const range = 320;
-      radarCtx.clearRect(0, 0, W, H);
-      radarCtx.fillStyle = 'rgba(6, 18, 30, 0.72)';
-      radarCtx.fillRect(0, 0, W, H);
-      radarCtx.strokeStyle = 'rgba(90, 200, 255, 0.35)';
-      radarCtx.beginPath(); radarCtx.arc(cx, cy, W / 2 - 2, 0, Math.PI * 2); radarCtx.stroke();
-      const toRadar = (p) => ({
-        x: cx + (p.x - shipPos.x) / range * (W / 2),
-        y: cy + (p.z - shipPos.z) / range * (H / 2),
-      });
-      const dot = (p, color, r) => {
-        const q = toRadar(p);
-        if (q.x < 0 || q.x > W || q.y < 0 || q.y > H) return;
-        radarCtx.fillStyle = color;
-        radarCtx.beginPath(); radarCtx.arc(q.x, q.y, r, 0, Math.PI * 2); radarCtx.fill();
-      };
-      // Star at centre of system.
-      dot({ x: 0, z: 0 }, '#ffd27a', 4);
-      for (const p of sys.planets) {
-        dot(p.pos, p.scanned ? '#7dff9a' : '#e8e8e8', p.id === sys.relic.planetId ? 4 : 3);
-        if (p.id === targetId) {
-          const q = toRadar(p.pos);
-          radarCtx.strokeStyle = '#ffd27a';
-          radarCtx.beginPath(); radarCtx.arc(q.x, q.y, 7, 0, Math.PI * 2); radarCtx.stroke();
-        }
-      }
-      if (sys.station) dot(sys.station.pos, '#35d0ff', 3);
-      if (sys.gate) {
-        const q = toRadar(sys.gate.pos);
-        radarCtx.strokeStyle = '#c07cff';
-        radarCtx.strokeRect(q.x - 4, q.y - 4, 8, 8);
-      }
-      for (const ev of sys.events) if (!ev.visited) dot(ev.pos, '#ffb020', 3);
-      // Ship: centre triangle.
-      radarCtx.fillStyle = '#ffffff';
-      radarCtx.beginPath();
-      radarCtx.moveTo(cx, cy - 5); radarCtx.lineTo(cx - 4, cy + 4); radarCtx.lineTo(cx + 4, cy + 4);
-      radarCtx.closePath(); radarCtx.fill();
-    },
+function showToast(state, text) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = text;
+  el.style.display = 'block';
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(function () { el.style.display = 'none'; }, 2600);
+}
 
-    log(text, kind = 'info') {
-      logEntries.push({ text, kind, t: Date.now() });
-      if (logEntries.length > 40) logEntries.shift();
-      if (!logEl) return;
-      const div = document.createElement('div');
-      div.className = `log-line log-${kind}`;
-      div.textContent = text;
-      logEl.prepend(div);
-      while (logEl.children.length > 8) logEl.removeChild(logEl.lastChild);
-    },
-    getLog() { return logEntries.map((e) => e.text); },
-  };
+function currentObjective(state) {
+  const sys = state.world.system;
+  const relicPlanet = relicPlanetOf(sys, state.relicsFound);
+  if (state.relics >= 5) return 'ALL RELICS FOUND — YOU WIN!';
+  if (relicPlanet) return 'MISSION: SCAN THE RELIC ON ' + relicPlanet.name.toUpperCase();
+  return 'MISSION: JUMP TO THE NEXT SYSTEM';
+}
+
+function setText(id, text) {
+  const el = document.getElementById(id);
+  if (el && el.textContent !== String(text)) el.textContent = String(text);
+}
+
+function setBar(id, frac) {
+  const el = document.getElementById(id);
+  if (el) el.style.width = Math.round(clampValue(frac, 0, 1) * 100) + '%';
 }

@@ -1,151 +1,83 @@
-// Nusantara Reach II — physics.js
-// Ship flight model: thrust, strafe, turn, roll, boost, drag. Pure math
-// on plain state objects — no DOM, no Three.js. The ship flies in the
-// XZ plane with a little Y freedom (up/down thrust), angle = heading.
+// physics.js — thrust, drift, fuel and collisions for Nusantara Reach III.
+// The ship flies on a 2D plane (x, z); Three.js renders it in 3D.
 
-import { FLIGHT } from './config.js';
-import { clamp, angleDelta, dist3 } from './util.js';
-
-// Fresh flight state for a ship. stats come from the chosen ship def
-// (speed/agility/hull/fuel/cargo/scan multipliers).
-export function makeFlightState(ship, difficulty) {
-  return {
-    pos: { x: 0, y: 4, z: 60 },
-    vel: { x: 0, y: 0, z: 0 },
-    angle: Math.PI,       // heading, radians; ship faces +Z rotated by angle
-    pitch: 0,
-    roll: 0,
-    speed: 0,
-    fuel: difficulty.startFuel * (ship.fuel / 100),
-    fuelMax: difficulty.startFuel * (ship.fuel / 100),
-    hull: difficulty.startHull * (ship.hull / 100),
-    hullMax: difficulty.startHull * (ship.hull / 100),
-    boost: 100,
-    boostMax: 100,
-    thrusting: false,
-    boosting: false,
-    strafing: 0,
-  };
+function thrustShip(state, dt, power) {
+  const diff = buildDifficultyTable()[state.difficulty];
+  const burn = 1.6 * power * diff.fuelDrain * dt;
+  if (state.fuel <= 0) return false;
+  state.fuel = Math.max(0, state.fuel - burn);
+  const accel = 46 * power * (1 + state.upgrades.engine * 0.15);
+  state.ship.vx += Math.cos(state.ship.heading) * accel * dt;
+  state.ship.vz += Math.sin(state.ship.heading) * accel * dt;
+  return true;
 }
 
-// One step. input: {thrust, back, left, right, up, down, strafeL,
-// strafeR, boost, rollL, rollR, assist}. dt in seconds. Returns events
-// the game should react to (e.g. collisions).
-export function stepFlight(st, input, ship, upgrades, mods, dt) {
-  const fuelUse = (mods && mods.fuelUse) || 1;
-  const events = [];
-  const eng = 1 + 0.12 * (upgrades.engine || 0);
-  const accel = FLIGHT.thrustAccel * ship.speed * eng;
-  const turn = FLIGHT.turnRate * ship.agility * (input.sensitivity || 1);
-
-  // Turning: A/D or arrows. Invert Y flips pitch only.
-  if (input.left) st.angle += turn * dt;
-  if (input.right) st.angle -= turn * dt;
-  const inv = input.invertY ? -1 : 1;
-  if (input.up) st.pitch = clamp(st.pitch + inv * 1.6 * dt, -0.5, 0.5);
-  if (input.down) st.pitch = clamp(st.pitch - inv * 1.6 * dt, -0.5, 0.5);
-  if (!input.up && !input.down) st.pitch *= Math.max(0, 1 - 3 * dt);
-
-  // Roll: visual banking into turns.
-  const targetRoll = (input.left ? 0.5 : 0) + (input.right ? -0.5 : 0);
-  st.roll += (targetRoll - st.roll) * Math.min(1, 6 * dt);
-
-  // Forward vector from heading + pitch.
-  const fx = Math.sin(st.angle) * Math.cos(st.pitch);
-  const fy = Math.sin(st.pitch);
-  const fz = Math.cos(st.angle) * Math.cos(st.pitch);
-  // Right vector.
-  const rx = Math.cos(st.angle), rz = -Math.sin(st.angle);
-
-  let ax = 0, ay = 0, az = 0;
-  st.thrusting = false;
-  if (input.thrust && st.fuel > 0) {
-    ax += fx * accel; ay += fy * accel; az += fz * accel;
-    st.thrusting = true;
-    st.fuel = Math.max(0, st.fuel - FLIGHT.fuelPerThrustSec * dt * fuelUse);
+function applyDrift(state, dt) {
+  const drag = 0.35;
+  state.ship.vx *= Math.pow(1 - drag, dt * 2);
+  state.ship.vz *= Math.pow(1 - drag, dt * 2);
+  const sp = Math.sqrt(state.ship.vx * state.ship.vx + state.ship.vz * state.ship.vz);
+  const max = state.shipSpeed || 62;
+  if (sp > max) {
+    state.ship.vx = state.ship.vx / sp * max;
+    state.ship.vz = state.ship.vz / sp * max;
   }
-  if (input.back && st.fuel > 0) {
-    ax -= fx * accel * 0.5; ay -= fy * accel * 0.5; az -= fz * accel * 0.5;
-    st.fuel = Math.max(0, st.fuel - FLIGHT.fuelPerThrustSec * 0.5 * dt * fuelUse);
+  state.ship.x += state.ship.vx * dt;
+  state.ship.z += state.ship.vz * dt;
+  const R = 430;
+  const d = Math.sqrt(state.ship.x * state.ship.x + state.ship.z * state.ship.z);
+  if (d > R) {
+    state.ship.x = state.ship.x / d * R;
+    state.ship.z = state.ship.z / d * R;
+    state.ship.vx *= -0.4; state.ship.vz *= -0.4;
   }
-  st.strafing = 0;
-  if (input.strafeL) { ax -= rx * FLIGHT.strafeAccel; az -= rz * FLIGHT.strafeAccel; st.strafing = -1; }
-  if (input.strafeR) { ax += rx * FLIGHT.strafeAccel; az += rz * FLIGHT.strafeAccel; st.strafing = 1; }
-
-  // Boost: limited meter, drains while held, regenerates otherwise.
-  st.boosting = false;
-  if (input.boost && st.boost > 1 && st.fuel > 0) {
-    const b = FLIGHT.boostMultiplier;
-    ax *= b; ay *= b; az *= b;
-    st.boost = Math.max(0, st.boost - FLIGHT.boostDrain * dt);
-    st.fuel = Math.max(0, st.fuel - FLIGHT.fuelPerBoostSec * dt * fuelUse);
-    st.boosting = true;
-  } else {
-    st.boost = Math.min(st.boostMax, st.boost + FLIGHT.boostRegen * dt);
-  }
-
-  // Integrate + drag + speed cap.
-  st.vel.x += ax * dt; st.vel.y += ay * dt; st.vel.z += az * dt;
-  const dragK = Math.max(0, 1 - FLIGHT.drag * dt);
-  st.vel.x *= dragK; st.vel.y *= dragK; st.vel.z *= dragK;
-  const sp = Math.hypot(st.vel.x, st.vel.y, st.vel.z);
-  const maxSp = FLIGHT.maxSpeed * ship.speed * eng * (st.boosting ? FLIGHT.boostMultiplier : 1);
-  if (sp > maxSp) {
-    const k = maxSp / sp;
-    st.vel.x *= k; st.vel.y *= k; st.vel.z *= k;
-  }
-  st.pos.x += st.vel.x * dt;
-  st.pos.y = clamp(st.pos.y + st.vel.y * dt, -30, 30);
-  st.pos.z += st.vel.z * dt;
-  st.speed = Math.hypot(st.vel.x, st.vel.y, st.vel.z);
-
-  // Flight assist: gentle auto-level of velocity drift when no input.
-  if (input.assist && !input.thrust && !input.back) {
-    st.vel.x *= Math.max(0, 1 - 0.8 * dt);
-    st.vel.z *= Math.max(0, 1 - 0.8 * dt);
-  }
-  return events;
+  state.ship.speed = Math.sqrt(state.ship.vx * state.ship.vx + state.ship.vz * state.ship.vz);
 }
 
-// Keep the ship out of planets and the star. Returns a list of
-// collisions {kind, name, damage} the game should apply.
-export function collideWorld(st, sys, difficulty) {
-  const hits = [];
-  // Star: hard exclusion.
-  const dStar = Math.hypot(st.pos.x, st.pos.y, st.pos.z);
-  if (dStar < sys.star.size + 6) {
-    pushOut(st, { x: 0, y: 0, z: 0 }, sys.star.size + 6);
-    hits.push({ kind: 'star', name: 'Bintang', damage: 25 * difficulty.hullDamage });
+function steerShip(state, dt, dir) {
+  state.ship.heading += dir * 2.6 * dt;
+}
+
+function checkAsteroidCollision(state, system) {
+  const diff = buildDifficultyTable()[state.difficulty];
+  for (let i = 0; i < system.asteroids.length; i++) {
+    const a = system.asteroids[i];
+    const d = distance2D(state.ship.x, state.ship.z, a.x, a.z);
+    if (d < a.radius + 3.5) {
+      const push = angleTo(a.x, a.z, state.ship.x, state.ship.z);
+      state.ship.vx += Math.cos(push) * 26;
+      state.ship.vz += Math.sin(push) * 26;
+      const dmg = Math.round(6 * diff.hullDamage);
+      state.hull = Math.max(0, state.hull - dmg);
+      state.ship.x = a.x + Math.cos(push) * (a.radius + 4);
+      state.ship.z = a.z + Math.sin(push) * (a.radius + 4);
+      return { hit: true, damage: dmg, rock: a };
+    }
   }
-  for (const p of sys.planets) {
-    const d = dist3(st.pos, p.pos);
+  return { hit: false };
+}
+
+function checkPlanetCollision(state, system) {
+  for (let i = 0; i < system.planets.length; i++) {
+    const p = system.planets[i];
+    const d = distance2D(state.ship.x, state.ship.z, p.x, p.z);
     if (d < p.radius + 3) {
-      pushOut(st, p.pos, p.radius + 3);
-      hits.push({ kind: 'planet', name: p.name, damage: 12 * difficulty.hullDamage });
+      const push = angleTo(p.x, p.z, state.ship.x, state.ship.z);
+      state.ship.x = p.x + Math.cos(push) * (p.radius + 3.5);
+      state.ship.z = p.z + Math.sin(push) * (p.radius + 3.5);
+      state.ship.vx *= -0.3; state.ship.vz *= -0.3;
+      return true;
     }
   }
-  for (const a of sys.asteroids) {
-    if (a.ore <= 0) continue;
-    const d = dist3(st.pos, a.pos);
-    if (d < a.radius + 2.5) {
-      pushOut(st, a.pos, a.radius + 2.5);
-      hits.push({ kind: 'asteroid', name: 'Asteroid', damage: 6 * difficulty.hullDamage });
-    }
-  }
-  return hits;
+  return false;
 }
 
-function pushOut(st, center, minDist) {
-  let dx = st.pos.x - center.x, dy = st.pos.y - center.y, dz = st.pos.z - center.z;
-  let d = Math.hypot(dx, dy, dz);
-  if (d < 0.001) { dx = 0; dy = 1; dz = 0; d = 1; }
-  const k = minDist / d;
-  st.pos.x = center.x + dx * k;
-  st.pos.y = center.y + dy * k;
-  st.pos.z = center.z + dz * k;
-  // Kill inward velocity so the ship does not stick.
-  const vn = (st.vel.x * dx + st.vel.y * dy + st.vel.z * dz) / d;
-  if (vn < 0) {
-    st.vel.x -= vn * dx / d; st.vel.y -= vn * dy / d; st.vel.z -= vn * dz / d;
-  }
+function jumpFuelCost(state) {
+  return jumpBaseCost() + state.systemIndex * jumpCostStep();
+}
+
+function canJump(state) {
+  const sys = state.world.system;
+  const d = distance2D(state.ship.x, state.ship.z, sys.gate.x, sys.gate.z);
+  return d < 70 && state.fuel >= jumpFuelCost(state);
 }

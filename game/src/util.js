@@ -1,12 +1,9 @@
-// Nusantara Reach II — util.js
-// Small helpers: seeded random numbers (deterministic per system), math
-// and formatting. No DOM, no Three.js here, so logic files can use it
-// without pulling in the renderer.
+// util.js — small deterministic helpers for Nusantara Reach III.
+// Every helper here is pure: same inputs, same outputs, no wall clock.
 
-// Mulberry32: a tiny deterministic PRNG. Same seed -> same sequence.
-export function makeRng(seed) {
+function mulberry32(seed) {
   let a = seed >>> 0;
-  return function rng() {
+  return function nextRandom() {
     a |= 0; a = (a + 0x6D2B79F5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
@@ -14,76 +11,48 @@ export function makeRng(seed) {
   };
 }
 
-export function hashSeed(str) {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
+function clampValue(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+function lerpValue(a, b, t) { return a + (b - a) * t; }
+
+function distance2D(ax, az, bx, bz) {
+  const dx = bx - ax, dz = bz - az;
+  return Math.sqrt(dx * dx + dz * dz);
+}
+
+function angleTo(ax, az, bx, bz) { return Math.atan2(bz - az, bx - ax); }
+
+function formatCredits(n) {
+  return Math.floor(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function formatTime(totalSeconds) {
+  const m = Math.floor(totalSeconds / 60);
+  const s = Math.floor(totalSeconds % 60);
+  return (m < 10 ? '0' + m : '' + m) + ':' + (s < 10 ? '0' + s : '' + s);
+}
+
+function pickFrom(rng, list) { return list[Math.floor(rng() * list.length)]; }
+
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
   return h >>> 0;
 }
 
-export function pick(rng, arr) {
-  return arr[Math.floor(rng() * arr.length)];
+function shuffleWith(rng, arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
 }
 
-export function range(rng, min, max) {
-  return min + rng() * (max - min);
-}
+function randomInRange(rng, lo, hi) { return lo + rng() * (hi - lo); }
 
-export function rangeInt(rng, min, max) {
-  return min + Math.floor(rng() * (max - min + 1));
-}
-
-export function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-export function lerp(a, b, t) {
-  return a + (b - a) * t;
-}
-
-// Shortest signed angle difference, for smooth turning.
-export function angleDelta(a, b) {
-  let d = (b - a) % (Math.PI * 2);
-  if (d > Math.PI) d -= Math.PI * 2;
-  if (d < -Math.PI) d += Math.PI * 2;
-  return d;
-}
-
-export function fmtInt(n) {
-  return Math.round(n).toLocaleString('en-US');
-}
-
-export function fmtTime(totalSeconds) {
-  const s = Math.max(0, Math.floor(totalSeconds));
-  const m = Math.floor(s / 60);
-  const sec = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
-}
-
-export function fmtDist(u) {
-  if (u >= 1000) return `${(u / 1000).toFixed(1)}k u`;
-  return `${Math.round(u)} u`;
-}
-
-// Distance between two {x,y,z} points.
-export function dist3(a, b) {
-  const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-// Tiny event bus so modules talk without importing each other.
-export function makeBus() {
-  const map = new Map();
-  return {
-    on(name, fn) {
-      if (!map.has(name)) map.set(name, []);
-      map.get(name).push(fn);
-    },
-    emit(name, data) {
-      const list = map.get(name);
-      if (list) for (const fn of list) fn(data);
-    },
-  };
+function clampAngle(angle) {
+  while (angle > Math.PI) angle -= Math.PI * 2;
+  while (angle < -Math.PI) angle += Math.PI * 2;
+  return angle;
 }
